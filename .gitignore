@@ -1,0 +1,8 @@
+.venv/
+original-timers.json
+/bin/
+.DS_Store
+range-*.csv
+range-*.svg
+*.log
+__pycache__/

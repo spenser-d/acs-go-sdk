@@ -1,0 +1,36 @@
+{"ms":26,"reader":"USB-B","state":"present","tag":1}
+{"ms":45,"reader":"USB-A","state":"present","tag":2}
+{"ms":17724,"reader":"USB-B","state":"empty"}
+{"ms":17724,"reader":"USB-A","state":"empty"}
+{"ms":20958,"reader":"USB-B","state":"present","tag":1}
+{"ms":21179,"reader":"USB-A","state":"present","tag":2}
+{"ms":24507,"reader":"USB-B","state":"empty"}
+{"ms":25839,"reader":"USB-B","state":"present","error":"scard: No smart card inserted."}
+{"ms":25840,"reader":"USB-B","state":"empty"}
+{"ms":26042,"reader":"USB-A","state":"empty"}
+{"ms":27714,"reader":"USB-A","state":"present","tag":2}
+{"ms":27933,"reader":"USB-B","state":"present","tag":1}
+{"ms":30330,"reader":"USB-B","state":"empty"}
+{"ms":30362,"reader":"USB-A","state":"empty"}
+{"ms":33485,"reader":"USB-A","state":"present","tag":2}
+{"ms":33488,"reader":"USB-B","state":"present","error":"scard: No smart card inserted."}
+{"ms":33488,"reader":"USB-B","state":"unresponsive"}
+{"ms":33883,"reader":"USB-A","state":"empty"}
+{"ms":34389,"reader":"USB-B","state":"present","tag":1}
+{"ms":35645,"reader":"USB-A","state":"present","tag":4}
+{"ms":82714,"reader":"USB-B","state":"empty"}
+{"ms":82843,"reader":"USB-A","state":"empty"}
+{"ms":83488,"reader":"USB-A","state":"present","error":"scard: No smart card inserted."}
+{"ms":83489,"reader":"USB-A","state":"empty"}
+{"ms":83646,"reader":"USB-B","state":"present","tag":2}
+{"ms":106483,"reader":"USB-A","state":"present","tag":5}
+{"ms":550458,"reader":"USB-A","state":"empty"}
+{"ms":550555,"reader":"USB-B","state":"empty"}
+{"ms":556768,"reader":"USB-A","state":"present","tag":1}
+{"ms":556977,"reader":"USB-B","state":"present","tag":2}
+{"ms":671258,"reader":"USB-A","state":"empty"}
+{"ms":671324,"reader":"USB-B","state":"empty"}
+{"ms":675197,"reader":"USB-B","state":"present","error":"scard: No smart card inserted."}
+{"ms":675199,"reader":"USB-B","state":"empty"}
+{"ms":676832,"reader":"USB-B","state":"present","tag":2}
+{"ms":676848,"reader":"USB-A","state":"present","tag":1}
