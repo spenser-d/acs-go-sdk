@@ -32,6 +32,9 @@ func confirm(ctx context.Context, sample func() (string, error), retryable func(
 			return "", err
 		}
 		value, err := sample()
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if err != nil {
 			if !retryable(err) {
 				return "", err

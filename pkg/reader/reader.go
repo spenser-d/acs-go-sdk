@@ -34,8 +34,11 @@ func uid(data []byte) (string, error) {
 	if data[n-2] != 0x90 || data[n-1] != 0 {
 		return "", fmt.Errorf("GET DATA failed: %X", data[n-2:])
 	}
-	if n == 2 {
-		return "", errors.New("empty UID")
+	// NFC-A UIDs, NFC-B PUPIs and eight-byte card identifiers.
+	switch n - 2 {
+	case 4, 7, 8, 10:
+	default:
+		return "", fmt.Errorf("invalid UID length: %d", n-2)
 	}
 	return strings.ToUpper(hex.EncodeToString(data[:n-2])), nil
 }

@@ -24,10 +24,16 @@ type found struct {
 }
 
 func discover(ctx context.Context, target string) ([]found, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	select {
 	case scanner <- struct{}{}:
 		defer func() { <-scanner }()
 	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if !enabled {
@@ -97,10 +103,28 @@ type link struct {
 	seq, last byte
 }
 
-func open(ctx context.Context, id string, run func(*link, Device) error) error {
-	if id == "" {
-		return errors.New("missing BLE identifier")
+// ErrReaderBusy indicates that this process already owns the BLE reader.
+var ErrReaderBusy = errors.New("Bluetooth reader already in use")
+
+var owners sync.Map
+
+// Keep ownership through disconnect and backoff. A second connection to
+// the same peripheral can replace its notification handlers.
+func claimBLE(ctx context.Context, id string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	if strings.TrimSpace(id) == "" {
+		return nil, errors.New("missing BLE identifier")
+	}
+	key := strings.ToUpper(id)
+	if _, busy := owners.LoadOrStore(key, struct{}{}); busy {
+		return nil, ErrReaderBusy
+	}
+	return func() { owners.Delete(key) }, nil
+}
+
+func open(ctx context.Context, id string, run func(*link, Device) error) error {
 	matches, err := discover(ctx, id)
 	if err != nil {
 		return err
@@ -114,6 +138,9 @@ func open(ctx context.Context, id string, run func(*link, Device) error) error {
 		return err
 	}
 	defer dev.Disconnect()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	services, err := dev.DiscoverServices([]bt.UUID{service(0)})
 	if err != nil {
 		return err
@@ -121,12 +148,18 @@ func open(ctx context.Context, id string, run func(*link, Device) error) error {
 	if len(services) != 1 {
 		return errors.New("missing ACS reader service")
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	chars, err := services[0].DiscoverCharacteristics([]bt.UUID{service(1), service(2), service(3)})
 	if err != nil {
 		return err
 	}
 	if len(chars) != 3 {
 		return errors.New("missing ACS characteristics")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	l := &link{connected: dev.Connected, write: chars[0].WriteWithoutResponse, replies: make(chan []byte, 32), events: make(chan byte, 32), overflow: make(chan struct{}, 1)}
 	fail := func() {
@@ -145,6 +178,9 @@ func open(ctx context.Context, id string, run func(*link, Device) error) error {
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	err = chars[2].EnableNotifications(func(p []byte) {
 		if len(p) == 2 && p[0] == 0x50 && (p[1] == 2 || p[1] == 3) {
 			select {
@@ -157,7 +193,23 @@ func open(ctx context.Context, id string, run func(*link, Device) error) error {
 	if err != nil {
 		return err
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return run(l, match.Device)
+}
+
+// An overflow invalidates even a complete reply waiting in the queue.
+func (l *link) check(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-l.overflow:
+		return errors.New("BLE queue overflow")
+	default:
+		return nil
+	}
 }
 
 // Each session has one owner. On any protocol error discard the connection.
@@ -174,10 +226,8 @@ func (l *link) command(ctx context.Context, cmd byte, data []byte) (*acs.Reply, 
 			return nil, errors.New("Bluetooth reader disconnected")
 		}
 	}
-	select {
-	case <-l.overflow:
-		return nil, errors.New("BLE queue overflow")
-	default:
+	if err := l.check(ctx); err != nil {
+		return nil, err
 	}
 	p := acs.Frame(cmd, l.seq, l.last, data)
 	n, err := l.write(p)
@@ -199,12 +249,18 @@ func (l *link) command(ctx context.Context, cmd byte, data []byte) (*acs.Reply, 
 		case <-l.overflow:
 			return nil, errors.New("BLE queue overflow")
 		case part := <-l.replies:
+			if len(part) == 0 {
+				return nil, errors.New("empty BLE reply fragment")
+			}
 			buf = append(buf, part...)
 			r, err := acs.Decode(buf, cmd, l.seq)
 			if err != nil {
 				return nil, err
 			}
 			if r != nil {
+				if err := l.check(ctx); err != nil {
+					return nil, err
+				}
 				l.last = r.Last
 				l.seq++
 				return r, nil
@@ -283,8 +339,13 @@ func (l *link) readOnce(ctx context.Context, grace time.Duration) (string, error
 
 // ReadBLE discovers, connects, reads one card and disconnects.
 func ReadBLE(ctx context.Context, id string) (string, error) {
+	release, err := claimBLE(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	var value string
-	err := open(ctx, id, func(l *link, _ Device) error {
+	err = open(ctx, id, func(l *link, _ Device) error {
 		var err error
 		value, err = l.readOnce(ctx, 1500*time.Millisecond)
 		return err
@@ -293,7 +354,7 @@ func ReadBLE(ctx context.Context, id string) (string, error) {
 }
 
 func (l *link) watch(ctx context.Context, d Device, p *presence) error {
-	first, notified := true, false
+	first := true
 	for {
 		grace := settle
 		if first {
@@ -305,7 +366,9 @@ func (l *link) watch(ctx context.Context, d Device, p *presence) error {
 		}
 		if status == 2 {
 			p.report(d, "", nil)
-		} else if first || notified || p.uid == "" || p.failed || status == 1 {
+		} else {
+			// A swap can leave the slot active with no notification. Recheck
+			// the UID on each poll without resetting an already active card.
 			var value string
 			if !first && status == 0 && p.uid != "" {
 				value, err = l.confirmActive(ctx)
@@ -317,7 +380,7 @@ func (l *link) watch(ctx context.Context, d Device, p *presence) error {
 			}
 			p.report(d, value, err)
 		}
-		first, notified = false, false
+		first = false
 		delay := 2 * time.Second
 		if p.failed {
 			delay = recoveryInterval
@@ -329,7 +392,6 @@ func (l *link) watch(ctx context.Context, d Device, p *presence) error {
 			return errors.New("BLE queue overflow")
 		case <-time.After(delay):
 		case <-l.events:
-			notified = true
 		}
 	}
 }
@@ -340,18 +402,34 @@ type session func(context.Context, string, func(*link, Device) error) error
 // offline, removing and replacing the same card is indistinguishable from
 // leaving it in place. A recovered event is a snapshot, not a new tap.
 func WatchBLE(ctx context.Context, id string, emit func(Event)) error {
+	if emit == nil {
+		return errors.New("missing event callback")
+	}
+	release, err := claimBLE(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return reconnect(ctx, id, emit, open)
 }
 
 func reconnect(ctx context.Context, id string, emit func(Event), connect session) error {
-	if id == "" {
-		return errors.New("missing BLE identifier")
-	}
-	p := presence{emit: emit}
-	delay := 250 * time.Millisecond
+	const initialDelay = 250 * time.Millisecond
+	delay := initialDelay
+	p := presence{emit: func(e Event) {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.State != "read_error" {
+			delay = initialDelay
+		}
+		emit(e)
+	}}
 	for ctx.Err() == nil {
 		err := connect(ctx, id, func(l *link, d Device) error {
-			delay = 250 * time.Millisecond
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			d.State = "connected"
 			emit(Event{Device: d})
 			d.RSSI = 0
