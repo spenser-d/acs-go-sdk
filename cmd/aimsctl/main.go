@@ -59,7 +59,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		var err error
 		transport := "pcsc"
 		if args[1] == "usb" {
-			value, err = reader.ReadUSB(id)
+			value, err = reader.ReadUSBContext(ctx, id)
 		} else {
 			transport = "ble"
 			value, err = reader.ReadBLE(ctx, id)

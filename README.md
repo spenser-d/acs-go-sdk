@@ -58,5 +58,14 @@ We tested the readers on macOS. We compiled the SDK for Windows and Linux withou
 
 Use `reader.WatchUSB` or `reader.WatchBLE`. Count only `present` events with a UID.
 A `recovered` event does not indicate a new card insertion.
+Use only one BLE session per reader in each process.
+
+## Handle short USB signal losses
+
+Use `reader.WaitUSB(ctx, id)` to get the next confirmed UID. Set a deadline for `ctx`.
+The next UID can come from a different card.
+
+For stationary cards, use `reader.WatchUSBWithOptions(ctx, id, reader.USBWatchOptions{RemovalDelay: time.Second}, emit)`.
+This delay can hide quick taps of the same card. For quick taps, keep the default 40 ms delay.
 
 [Apache License 2.0](LICENSE)
