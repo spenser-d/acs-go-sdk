@@ -65,7 +65,7 @@ func (p *presence) report(d Device, value string, err error) {
 	if err != nil {
 		if !p.failed {
 			d.State = "read_error"
-			p.emit(Event{Device: d, Error: err.Error()})
+			p.emit(newEvent(d, "", err))
 		}
 		p.failed = true
 		return
@@ -73,7 +73,7 @@ func (p *presence) report(d Device, value string, err error) {
 	if p.known && p.uid == value {
 		if p.failed || p.resuming {
 			d.State = "recovered"
-			p.emit(Event{Device: d, UID: value})
+			p.emit(newEvent(d, value, nil))
 		}
 		p.failed, p.resuming = false, false
 		return
@@ -81,12 +81,12 @@ func (p *presence) report(d Device, value string, err error) {
 	// A different, confirmed UID can arrive without an intermediate empty state.
 	if p.uid != "" && value != "" {
 		d.State = "empty"
-		p.emit(Event{Device: d})
+		p.emit(newEvent(d, "", nil))
 	}
 	p.known, p.uid, p.failed, p.resuming = true, value, false, false
 	d.State = "empty"
 	if value != "" {
 		d.State = "present"
 	}
-	p.emit(Event{Device: d, UID: value})
+	p.emit(newEvent(d, value, nil))
 }

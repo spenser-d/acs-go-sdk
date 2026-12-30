@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"github.com/ebfe/scard"
 	"github.com/spenser-d/acs-go-sdk/internal/acs"
+	"github.com/spenser-d/acs-go-sdk/internal/scard"
 	"testing"
 	"time"
 )
@@ -31,7 +31,7 @@ func TestUSB(t *testing.T) {
 func TestBLERead(t *testing.T) {
 	l := &link{replies: make(chan []byte, 2)}
 	// Captured empty and active status shapes, synthetic ATR and UID.
-	l.write = func(p []byte) (int, error) {
+	l.write = func(_ context.Context, p []byte) (int, error) {
 		var data []byte
 		code := byte(0x80)
 		switch p[7] {
@@ -62,7 +62,7 @@ func TestBLERead(t *testing.T) {
 }
 func TestRejectStale(t *testing.T) {
 	l := &link{replies: make(chan []byte, 1)}
-	l.write = func(p []byte) (int, error) {
+	l.write = func(_ context.Context, p []byte) (int, error) {
 		l.replies <- acs.Frame(0x80, 99, 99, []byte{1, 0x90, 0})
 		return len(p), nil
 	}
@@ -86,7 +86,7 @@ func TestReadOnceStartup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			l := &link{replies: make(chan []byte, 1), events: make(chan byte, 1)}
 			checks := 0
-			l.write = func(p []byte) (int, error) {
+			l.write = func(_ context.Context, p []byte) (int, error) {
 				var reply []byte
 				switch p[7] {
 				case acs.Status:

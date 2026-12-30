@@ -13,9 +13,14 @@ const (
 	Transfer byte = 0x6f
 )
 
-// Frame uses a big-endian envelope length and a little-endian CCID length.
+const MaxBody = 4096
+
+// Frame returns nil if the envelope would exceed MaxBody. It uses a big-endian envelope length and a little-endian CCID length.
 // Only short APDUs on the contactless slot are needed for UID reads.
 func Frame(cmd, seq, last byte, data []byte) []byte {
+	if len(data) > MaxBody-10 {
+		return nil
+	}
 	p := make([]byte, 19+len(data))
 	p[0], p[5], p[6], p[7], p[13] = 0x55, seq, last, cmd, seq
 	binary.BigEndian.PutUint16(p[2:], uint16(len(data)+10))
@@ -35,6 +40,7 @@ func xor(p []byte) (x byte) {
 
 type Reply struct {
 	Last, Status byte
+	Mute         bool
 	Data         []byte
 }
 
@@ -44,7 +50,7 @@ func Decode(p []byte, cmd, seq byte) (*Reply, error) {
 		return nil, nil
 	}
 	n := int(binary.BigEndian.Uint16(p[2:4]))
-	if p[0] != 0x55 || p[1] != 0 || n < 10 || n > 4096 {
+	if p[0] != 0x55 || p[1] != 0 || n < 10 || n > MaxBody {
 		return nil, errors.New("invalid ACS header")
 	}
 	if len(p) < n+9 {
@@ -63,11 +69,14 @@ func Decode(p []byte, cmd, seq byte) (*Reply, error) {
 	if cmd == Status {
 		want = 0x81
 	}
-	if p[7] != want || p[14]&0xc0 != 0 || p[14]&3 == 3 {
+	// A failed ICC_MUTE on PowerOn or Transfer is a valid response.
+	// Preserve sequence tracking and let the caller reconcile card presence.
+	mute := want == 0x80 && p[14]&0xc0 == 0x40 && p[15] == 0xfe
+	if p[7] != want || p[14]&0x3c != 0 || (p[14]&0xc0 != 0 && !mute) || p[14]&3 == 3 {
 		return nil, fmt.Errorf("CCID response %02x status %02x error %02x", p[7], p[14], p[15])
 	}
 	if want == 0x80 && p[16] != 0 {
 		return nil, errors.New("chained CCID response unsupported")
 	}
-	return &Reply{p[6], p[14] & 3, p[17 : len(p)-2]}, nil
+	return &Reply{Last: p[6], Status: p[14] & 3, Mute: mute, Data: p[17 : len(p)-2]}, nil
 }

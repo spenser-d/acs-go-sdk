@@ -11,8 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/ebfe/scard"
 	"github.com/spenser-d/acs-go-sdk/internal/acs"
+	"github.com/spenser-d/acs-go-sdk/internal/scard"
 )
 
 func TestUIDConfirmation(t *testing.T) {
@@ -186,7 +186,7 @@ func TestBLERecovery(t *testing.T) {
 			l := &link{replies: make(chan []byte, 1)}
 			alive := true
 			l.connected = func() (bool, error) { return alive, nil }
-			l.write = func(p []byte) (int, error) {
+			l.write = func(_ context.Context, p []byte) (int, error) {
 				if !alive {
 					t.Fatal("write attempted after disconnect")
 				}
@@ -243,7 +243,7 @@ func TestBLEBurstAndSequenceWrap(t *testing.T) {
 		l.events <- 2
 		l.events <- 3
 		count := 0
-		l.write = func(p []byte) (int, error) {
+		l.write = func(_ context.Context, p []byte) (int, error) {
 			count++
 			if p[5] != byte(253+count) {
 				t.Fatalf("sequence skipped on command %d", count)
@@ -270,7 +270,7 @@ func TestBLEBurstAndSequenceWrap(t *testing.T) {
 func TestBLEFailureBoundaries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		writes := 0
-		l := &link{overflow: make(chan struct{}, 1), write: func(p []byte) (int, error) { writes++; return len(p), nil }}
+		l := &link{overflow: make(chan struct{}, 1), write: func(_ context.Context, p []byte) (int, error) { writes++; return len(p), nil }}
 		l.overflow <- struct{}{}
 		if _, err := l.command(t.Context(), acs.Status, nil); err == nil || writes != 0 {
 			t.Fatal("ignored overflow")

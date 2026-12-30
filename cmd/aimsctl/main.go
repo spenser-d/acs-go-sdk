@@ -1,29 +1,50 @@
-// Command aimsctl prints JSON Lines. Only read and watch request card IDs.
+// Command aimsctl prints JSON Lines. Read, wait and watch include card IDs.
 package main
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
-	"github.com/spenser-d/acs-go-sdk/pkg/reader"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spenser-d/acs-go-sdk/pkg/reader"
 )
 
 const usage = `Usage:
-  aimsctl list                 List USB / PC/SC slots
-  aimsctl scan                 Scan for ACR1555 Bluetooth readers
-  aimsctl read usb|ble ID      Read a UID once
-  aimsctl watch usb|ble ID     Stream changes until Ctrl+C
+  aimsctl list                                  List USB slots
+  aimsctl scan                                  Scan for Bluetooth readers
+  aimsctl read [-timeout 10s] usb|ble ID         Read once
+  aimsctl wait [-timeout 30s] usb|ble ID         Wait for a readable card
+  aimsctl watch [-removal-delay 1s] usb ID       Monitor a USB slot
+  aimsctl watch ble ID                           Monitor a Bluetooth reader
 
-Use the exact id from list or scan. Quote names containing spaces.
-Output is JSON Lines. Read and watch include card identifiers.`
+Times above are examples. Omit -timeout for no overall deadline.
+Quote IDs containing spaces. Read, wait and watch print card identifiers.`
+
+type operations struct {
+	list, scan func(context.Context) ([]reader.Device, error)
+	read, wait func(reader.Device, context.Context) (string, error)
+	watch      func(context.Context, reader.Device, time.Duration, func(reader.Event)) error
+}
 
 func run(ctx context.Context, args []string, out io.Writer) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	return execute(ctx, args, out, operations{reader.ListUSBContext, reader.ScanBLE, reader.Device.Read, reader.Device.Wait,
+		func(ctx context.Context, d reader.Device, delay time.Duration, emit func(reader.Event)) error {
+			if d.Transport == reader.TransportUSB {
+				return reader.WatchUSBWithOptions(ctx, d.ID, reader.USBWatchOptions{RemovalDelay: delay}, emit)
+			}
+			return d.Watch(ctx, emit)
+		}})
+}
+
+func execute(ctx context.Context, args []string, out io.Writer, ops operations) error {
 	enc := json.NewEncoder(out)
 	if len(args) == 1 {
 		var devices []reader.Device
@@ -33,9 +54,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			_, err = fmt.Fprintln(out, usage)
 			return err
 		case "list":
-			devices, err = reader.ListUSB()
+			devices, err = ops.list(ctx)
 		case "scan":
-			devices, err = reader.ScanBLE(ctx)
+			devices, err = ops.scan(ctx)
 		default:
 			return errors.New(usage)
 		}
@@ -49,52 +70,81 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return nil
 	}
-	if len(args) != 3 || (args[1] != "usb" && args[1] != "ble") || args[2] == "" {
+	if len(args) < 3 {
 		return errors.New(usage)
 	}
-	id := args[2]
-	switch args[0] {
-	case "read":
-		var value string
-		var err error
-		transport := "pcsc"
-		if args[1] == "usb" {
-			value, err = reader.ReadUSBContext(ctx, id)
-		} else {
-			transport = "ble"
-			value, err = reader.ReadBLE(ctx, id)
+	action := args[0]
+	flags := flag.NewFlagSet(action, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	var delay, timeout time.Duration
+	switch action {
+	case "watch":
+		flags.DurationVar(&delay, "removal-delay", 0, "USB removal delay")
+	case "read", "wait":
+		flags.DurationVar(&timeout, "timeout", 0, "overall deadline")
+	default:
+		return errors.New(usage)
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 2 || strings.TrimSpace(flags.Arg(1)) == "" || timeout < 0 || delay < 0 {
+		return errors.New(usage)
+	}
+	d := reader.Device{ID: flags.Arg(1)}
+	switch flags.Arg(0) {
+	case "usb":
+		d.Transport = reader.TransportUSB
+		d.Name = d.ID
+	case "ble":
+		if flags.NFlag() > 0 && action == "watch" {
+			return errors.New("-removal-delay applies only to USB")
 		}
+		d.Transport = reader.TransportBLE
+		d.ID = strings.TrimSpace(d.ID)
+	default:
+		return errors.New(usage)
+	}
+	if action != "watch" {
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		op := ops.read
+		if action == "wait" {
+			op = ops.wait
+		}
+		value, err := op(d, ctx)
 		if err != nil {
 			return err
 		}
-		return enc.Encode(reader.Event{Device: reader.Device{ID: id, Transport: transport, State: "present"}, UID: value})
-	case "watch":
-		var outputErr error
-		emit := func(e reader.Event) {
-			if outputErr == nil {
-				outputErr = enc.Encode(e)
-				if outputErr != nil {
-					cancel()
-				}
+		d.State = reader.StatePresent
+		return enc.Encode(reader.Event{Device: d, UID: value})
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var outputErr error
+	err := ops.watch(ctx, d, delay, func(e reader.Event) {
+		if outputErr == nil {
+			outputErr = enc.Encode(e)
+			if outputErr != nil {
+				cancel()
 			}
 		}
-		watch := reader.WatchUSB
-		if args[1] == "ble" {
-			watch = reader.WatchBLE
-		}
-		err := watch(ctx, id, emit)
-		if outputErr != nil {
-			return outputErr
-		}
-		return err
+	})
+	if outputErr != nil {
+		return outputErr
 	}
-	return errors.New(usage)
+	return err
 }
+
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:], os.Stdout)
+	interrupted := ctx.Err() != nil
 	stop()
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if err != nil && !(interrupted && errors.Is(err, context.Canceled)) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

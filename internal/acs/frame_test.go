@@ -54,3 +54,12 @@ func FuzzDecode(f *testing.F) {
 	f.Add(raw("5500000a0000008100000000000002000089aa"))
 	f.Fuzz(func(t *testing.T, p []byte) { Decode(p, Status, 0) })
 }
+
+func TestLengthBoundary(t *testing.T) {
+	if Frame(Transfer, 0, 0, make([]byte, 65526)) != nil {
+		t.Fatal("truncated envelope")
+	}
+	if Frame(Transfer, 0, 0, make([]byte, MaxBody-10)) == nil {
+		t.Fatal("rejected maximum")
+	}
+}

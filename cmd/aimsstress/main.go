@@ -1,19 +1,22 @@
-// Command aimsstress monitors exactly two ACR122Us and one ACR1555 concurrently.
-// Card numbers are assigned in memory for this run only.
+// Command aimsstress records anonymized observations from concurrent readers.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
-	"github.com/spenser-d/acs-go-sdk/pkg/reader"
+	"io"
 	"os"
 	"os/signal"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/spenser-d/acs-go-sdk/pkg/reader"
 )
 
 type record struct {
@@ -24,65 +27,132 @@ type record struct {
 	Error  string `json:"error,omitempty"`
 }
 
+type watcher func(context.Context, string, func(reader.Event)) error
+type target struct {
+	label, id string
+	watch     watcher
+}
+
 func main() {
-	duration := flag.Duration("duration", 6*time.Minute, "monitoring window")
-	id := flag.String("ble", "", "ACR1555 BLE identifier")
-	flag.Parse()
-	if *id == "" || *duration <= 0 {
-		flag.Usage()
-		os.Exit(2)
-	}
-	devices, err := reader.ListUSB()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err := run(ctx, os.Args[1:], os.Stdout)
+	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	var names []string
-	for _, d := range devices {
-		if strings.Contains(strings.ToUpper(d.ID), "ACR122U") {
-			names = append(names, d.ID)
+}
+
+func run(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("aimsstress", flag.ContinueOnError)
+	duration := fs.Duration("duration", 6*time.Minute, "monitoring window")
+	id := fs.String("ble", "", "ACR1555 BLE identifier")
+	var ids []string
+	fs.Func("usb", "exact slot ID, repeat for each USB reader", func(s string) error {
+		if strings.TrimSpace(s) == "" {
+			return errors.New("missing slot name")
 		}
+		ids = append(ids, s)
+		return nil
+	})
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
 	}
-	if len(names) != 2 {
-		fmt.Fprintln(os.Stderr, "expected two ACR122U slots")
-		os.Exit(1)
+	if fs.NArg() != 0 || *duration <= 0 {
+		return errors.New("invalid arguments or duration")
 	}
-	sort.Strings(names)
-	base, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	ctx, cancel := context.WithTimeout(base, *duration)
+	if len(ids) == 0 {
+		if strings.TrimSpace(*id) == "" {
+			return errors.New("specify -usb or -ble")
+		}
+		devices, err := reader.ListUSBContext(ctx)
+		if err != nil {
+			return err
+		}
+		for _, d := range devices {
+			if strings.Contains(strings.ToUpper(d.ID), "ACR122U") {
+				ids = append(ids, d.ID)
+			}
+		}
+		if len(ids) != 2 {
+			return errors.New("expected two ACR122U slots, or specify -usb explicitly")
+		}
+		sort.Strings(ids)
+	}
+	var targets []target
+	seen := map[string]bool{}
+	for i, name := range ids {
+		if seen[name] {
+			return errors.New("duplicate USB slot")
+		}
+		seen[name] = true
+		label := fmt.Sprintf("USB-%d", i+1)
+		if i < 26 {
+			label = fmt.Sprintf("USB-%c", 'A'+i)
+		}
+		targets = append(targets, target{label, name, reader.WatchUSB})
+	}
+	if *id != "" {
+		targets = append(targets, target{"BLE", *id, reader.WatchBLE})
+	}
+	return monitor(ctx, *duration, targets, out)
+}
+
+func monitor(parent context.Context, duration time.Duration, targets []target, out io.Writer) error {
+	ctx, cancel := context.WithTimeout(parent, duration)
 	defer cancel()
 	start := time.Now()
 	tags := map[string]int{}
+	observed := map[string]bool{}
 	var mu sync.Mutex
-	out := json.NewEncoder(os.Stdout)
-	log := func(label string, e reader.Event) {
+	enc := json.NewEncoder(out)
+	var failure error
+	log := func(label string, e reader.Event, cause error) {
 		mu.Lock()
 		defer mu.Unlock()
+		if cause != nil && failure == nil {
+			failure = fmt.Errorf("%s: %w", label, cause)
+			cancel()
+		}
+		switch e.State {
+		case reader.StateEmpty, reader.StatePresent, reader.StateRecovered:
+			observed[label] = true
+		case reader.StateRetrying, reader.StateReadError, reader.StateUnavailable:
+			observed[label] = false
+		}
 		if e.UID != "" && tags[e.UID] == 0 {
 			tags[e.UID] = len(tags) + 1
 		}
-		if err := out.Encode(record{time.Since(start).Milliseconds(), label, e.State, tags[e.UID], e.Error}); err != nil {
+		if err := enc.Encode(record{time.Since(start).Milliseconds(), label, e.State, tags[e.UID], e.Error}); err != nil {
+			failure = errors.Join(failure, err)
 			cancel()
 		}
 	}
 	var wg sync.WaitGroup
-	for i, name := range append(names, *id) {
-		label := []string{"USB-A", "USB-B", "BLE"}[i]
-		watch := reader.WatchUSB
-		if i == 2 {
-			watch = reader.WatchBLE
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			err := watch(ctx, name, func(e reader.Event) { log(label, e) })
-			if err != nil && ctx.Err() == nil {
-				log(label, reader.Event{Device: reader.Device{State: "failed"}, Error: err.Error()})
-				cancel()
+	for _, r := range targets {
+		wg.Go(func() {
+			err := r.watch(ctx, r.id, func(e reader.Event) { log(r.label, e, nil) })
+			if ctx.Err() != nil && (err == nil || errors.Is(err, ctx.Err())) {
+				return
 			}
-		}()
+			if err == nil {
+				err = errors.New("watcher stopped early")
+			}
+			log(r.label, reader.Event{Device: reader.Device{State: "failed"}, Error: err.Error()}, err)
+		})
 	}
 	wg.Wait()
-	log("all", reader.Event{Device: reader.Device{State: "stopped"}})
+	if failure == nil && parent.Err() == nil {
+		for _, r := range targets {
+			if !observed[r.label] {
+				err := errors.New("no healthy final snapshot")
+				log(r.label, reader.Event{Device: reader.Device{State: "failed"}, Error: err.Error()}, err)
+			}
+		}
+	}
+	log("all", reader.Event{Device: reader.Device{State: "stopped"}}, nil)
+	return failure
 }

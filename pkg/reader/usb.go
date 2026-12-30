@@ -7,13 +7,29 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ebfe/scard"
+	"github.com/spenser-d/acs-go-sdk/internal/scard"
 )
 
 func supported(name string) bool {
-	s := strings.TrimPrefix(strings.ToUpper(name), "ACS ")
-	return (strings.HasPrefix(s, "ACR122U") || strings.HasPrefix(s, "ACR1555")) && !strings.Contains(s, "SAM")
+	if strings.ContainsRune(name, 0) {
+		return false
+	}
+	s := strings.ToUpper(strings.TrimSpace(name))
+	for _, prefix := range []string{"ADVANCED CARD SYSTEMS, LTD.", "ADVANCED CARD SYSTEMS, LTD", "ADVANCED CARD SYSTEMS LTD.", "ADVANCED CARD SYSTEMS LTD", "ADVANCED CARD SYSTEMS", "ACS"} {
+		if strings.HasPrefix(s, prefix+" ") {
+			s = strings.TrimSpace(s[len(prefix):])
+			break
+		}
+	}
+	s = strings.TrimPrefix(s, "ACS ")
+	for _, word := range strings.FieldsFunc(s, func(r rune) bool { return r < 'A' || r > 'Z' }) {
+		if word == "ICC" || word == "CONTACT" || strings.HasPrefix(word, "SAM") {
+			return false
+		}
+	}
+	return strings.HasPrefix(s, "ACR122U") || strings.HasPrefix(s, "ACR1555")
 }
+
 func state(s scard.StateFlag) string {
 	switch {
 	case s&(scard.StateUnknown|scard.StateUnavailable) != 0:
@@ -28,60 +44,84 @@ func state(s scard.StateFlag) string {
 	return "unknown"
 }
 
-func device(s scard.ReaderState) Device {
-	return Device{Transport: "pcsc", Name: s.Reader, ID: s.Reader, State: state(s.EventState)}
+type usbContext interface {
+	ListReaders() ([]string, error)
+	Status(string, scard.StateFlag, time.Duration) (scard.StateFlag, error)
+	Transmit(string, []byte) ([]byte, error)
+	Cancel()
+	Release()
 }
 
-// ListUSB lists matching PC/SC slots. Some drivers also expose Bluetooth or
-// unlabelled SAM slots. Verify physical roles after reconnecting.
-func ListUSB() ([]Device, error) {
-	c, err := scard.EstablishContext()
-	if err != nil {
+// Cancel wakes a pending status wait. Wait for the callback before freeing
+// the native handle so cancellation cannot hit a recycled context.
+func releaseOnCancel(ctx context.Context, c usbContext) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { defer close(done); c.Cancel() })
+	return func() {
+		if !stop() {
+			<-done
+		}
+		c.Release()
+	}
+}
+
+// ListUSB lists matching PC/SC slots. Verify physical roles after reconnect.
+func ListUSB() ([]Device, error) { return ListUSBContext(context.Background()) }
+
+// ListUSBContext lists contactless slots with cancellation between driver calls.
+func ListUSBContext(ctx context.Context) ([]Device, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	defer c.Release()
+	c, err := scard.EstablishContext()
+	if err != nil {
+		return nil, usbError(err)
+	}
+	defer releaseOnCancel(ctx, c)()
+	return listSlots(ctx, c)
+}
+
+func listSlots(ctx context.Context, c usbContext) ([]Device, error) {
 	names, err := c.ListReaders()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if errors.Is(err, scard.ErrNoReadersAvailable) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
-	}
-	var slots []scard.ReaderState
-	for _, name := range names {
-		if supported(name) {
-			slots = append(slots, scard.ReaderState{Reader: name})
-		}
-	}
-	if len(slots) == 0 {
-		return nil, nil
-	}
-	if err = c.GetStatusChange(slots, 0); err != nil {
-		return nil, err
+		return nil, usbError(err)
 	}
 	var result []Device
-	for _, s := range slots {
-		result = append(result, device(s))
+	for _, name := range names {
+		if !supported(name) {
+			continue
+		}
+		flags, e := c.Status(name, scard.StateUnaware, 0)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if e != nil {
+			return nil, usbError(e)
+		}
+		result = append(result, Device{Transport: TransportUSB, ID: name, Name: name, State: state(flags)})
 	}
 	return result, nil
 }
 
-// The ACR122U can return 6300 immediately before a temporary loss of
-// card contact. Only WaitUSB retries this status across placements.
-var errUSB6300 = errors.New("GET DATA failed: 6300")
+func usbError(err error) error {
+	for _, cause := range []error{scard.ErrUnknownReader, scard.ErrReaderUnavailable, scard.ErrNoService, scard.ErrServiceStopped, scard.ErrNoReadersAvailable} {
+		if errors.Is(err, cause) {
+			return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+	}
+	return err
+}
 
-func transmit(c *scard.Context, id string) (string, error) {
-	card, err := c.Connect(id, scard.ShareShared, scard.ProtocolAny)
+func transmit(c usbContext, id string) (string, error) {
+	data, err := c.Transmit(id, getUID())
 	if err != nil {
-		return "", err
-	}
-	defer card.Disconnect(scard.LeaveCard)
-	data, err := card.Transmit(getUID())
-	if err != nil {
-		return "", err
-	}
-	if len(data) == 2 && data[0] == 0x63 && data[1] == 0 {
-		return "", errUSB6300
+		return "", usbError(err)
 	}
 	return uid(data)
 }
@@ -98,13 +138,13 @@ func ReadUSBContext(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	if !supported(id) {
-		return "", errors.New("select an ACS contactless reader")
+		return "", ErrUnsupported
 	}
 	c, err := scard.EstablishContext()
 	if err != nil {
-		return "", err
+		return "", usbError(err)
 	}
-	defer c.Release()
+	defer releaseOnCancel(ctx, c)()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
@@ -119,6 +159,8 @@ func ReadUSBContext(ctx context.Context, id string) (string, error) {
 	switch s := state(flags); s {
 	case "empty":
 		return "", ErrNoCard
+	case "unavailable":
+		return "", ErrUnavailable
 	case "present":
 		value, err := slot.read(ctx)
 		if err != nil {
@@ -155,7 +197,7 @@ func waitUSB(ctx context.Context, read func() (string, error)) (string, error) {
 		if err == nil {
 			return v, nil
 		}
-		if !errors.Is(err, ErrNoCard) && !errors.Is(err, ErrUnstable) && !errors.Is(err, errUSB6300) && !transientUSB(err) {
+		if !errors.Is(err, ErrNoCard) && !errors.Is(err, ErrUnstable) && !transientUSB(err) {
 			return "", err
 		}
 		select {
@@ -167,15 +209,15 @@ func waitUSB(ctx context.Context, read func() (string, error)) (string, error) {
 }
 
 func transientUSB(err error) bool {
-	switch err {
-	case scard.ErrNoSmartcard, scard.ErrRemovedCard, scard.ErrResetCard,
-		scard.ErrNotReady, scard.ErrUnresponsiveCard, scard.ErrSharingViolation:
-		return true
+	for _, cause := range []error{scard.ErrNoSmartcard, scard.ErrRemovedCard, scard.ErrResetCard, scard.ErrUnpoweredCard, scard.ErrNotReady, scard.ErrUnresponsiveCard, scard.ErrSharingViolation, errUSB6300} {
+		if errors.Is(err, cause) {
+			return true
+		}
 	}
 	return false
 }
 
-func confirmUSB(ctx context.Context, c *scard.Context, id string) (string, error) {
+func confirmUSB(ctx context.Context, c usbContext, id string) (string, error) {
 	return withSlot(ctx, id, func() (string, error) {
 		return confirm(ctx, func() (string, error) { return transmit(c, id) }, transientUSB)
 	})
@@ -187,7 +229,7 @@ type slotSource interface {
 }
 
 type pcscSlot struct {
-	ctx     *scard.Context
+	ctx     usbContext
 	id      string
 	current scard.StateFlag
 }
@@ -197,16 +239,14 @@ func (s *pcscSlot) read(ctx context.Context) (string, error) { return confirmUSB
 // A fresh snapshot on timeout reconciles changes even when a driver misses
 // a notification. These status checks do not themselves send any card command.
 func (s *pcscSlot) next(wait time.Duration) (scard.StateFlag, error) {
-	slots := []scard.ReaderState{{Reader: s.id, CurrentState: s.current}}
-	err := s.ctx.GetStatusChange(slots, wait)
+	flags, err := s.ctx.Status(s.id, s.current, wait)
 	if errors.Is(err, scard.ErrTimeout) {
-		slots[0].CurrentState = scard.StateUnaware
-		err = s.ctx.GetStatusChange(slots, 0)
+		flags, err = s.ctx.Status(s.id, scard.StateUnaware, 0)
 	}
 	if err != nil {
-		return 0, err
+		return 0, usbError(err)
 	}
-	s.current = slots[0].EventState &^ scard.StateChanged
+	s.current = flags &^ scard.StateChanged
 	return s.current, nil
 }
 
@@ -250,13 +290,13 @@ func WatchUSBWithOptions(ctx context.Context, id string, opts USBWatchOptions, e
 		return ctx.Err()
 	}
 	if !supported(id) {
-		return errors.New("select an ACS contactless reader")
+		return ErrUnsupported
 	}
 	c, err := scard.EstablishContext()
 	if err != nil {
-		return err
+		return usbError(err)
 	}
-	defer c.Release()
+	defer releaseOnCancel(ctx, c)()
 	return watchSlotDelay(ctx, id, &pcscSlot{ctx: c, id: id}, emit, opts.RemovalDelay)
 }
 
@@ -274,7 +314,7 @@ func watchSlotDelay(ctx context.Context, id string, slot slotSource, emit func(E
 	}}
 	var previous string
 	var counter scard.StateFlag
-	var changed, nextRead time.Time
+	var changed, nextRead, failedSince time.Time
 	wait := time.Duration(0)
 	for ctx.Err() == nil {
 		flags, err := slot.next(wait)
@@ -295,9 +335,10 @@ func watchSlotDelay(ctx context.Context, id string, slot slotSource, emit func(E
 		switch current {
 		case "unavailable":
 			d.State = current
-			emit(Event{Device: d})
-			return errors.New("reader unavailable")
+			p.emit(newEvent(d, "", nil))
+			return ErrUnavailable
 		case "empty":
+			failedSince = time.Time{}
 			if p.known && p.uid != "" && now.Sub(changed) < removalDelay {
 				wait = min(reconcile, removalDelay-now.Sub(changed))
 				continue
@@ -319,6 +360,21 @@ func watchSlotDelay(ctx context.Context, id string, slot slotSource, emit func(E
 				previous = ""
 				wait = 0
 				continue
+			}
+			if errors.Is(readErr, ErrUnavailable) {
+				return readErr
+			}
+			if errors.Is(readErr, errUSB6300) && p.uid != "" && removalDelay > settle {
+				if failedSince.IsZero() {
+					failedSince = time.Now()
+				}
+				if remaining := removalDelay - time.Since(failedSince); remaining > 0 {
+					wait = min(reconcile, remaining)
+					nextRead = time.Now().Add(wait)
+					continue
+				}
+			} else {
+				failedSince = time.Time{}
 			}
 			if readErr != nil {
 				nextRead = time.Now().Add(recoveryInterval)

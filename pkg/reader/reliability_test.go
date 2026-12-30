@@ -8,8 +8,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/ebfe/scard"
 	"github.com/spenser-d/acs-go-sdk/internal/acs"
+	"github.com/spenser-d/acs-go-sdk/internal/scard"
 )
 
 // The reader stays active, but both removal and insertion notifications are lost.
@@ -20,7 +20,7 @@ func TestSilentBLESwap(t *testing.T) {
 		l := &link{replies: make(chan []byte, 1)}
 		start := time.Now()
 		powers := 0
-		l.write = func(p []byte) (int, error) {
+		l.write = func(_ context.Context, p []byte) (int, error) {
 			code := byte(0x80)
 			var data []byte
 			switch p[7] {
@@ -91,7 +91,7 @@ func TestUSBChangeDuringRead(t *testing.T) {
 
 func TestBLEOverflowDuringWrite(t *testing.T) {
 	l := &link{replies: make(chan []byte, 1), overflow: make(chan struct{}, 1)}
-	l.write = func(p []byte) (int, error) {
+	l.write = func(_ context.Context, p []byte) (int, error) {
 		l.replies <- acs.Frame(0x81, p[5], 0, nil)
 		l.overflow <- struct{}{}
 		return len(p), nil
