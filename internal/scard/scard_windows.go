@@ -35,31 +35,20 @@ func EstablishContext() (*Context, error) {
 	return c, status(uint32(r))
 }
 
-func (c *Context) Release() { release.Call(c.handle) }
-func (c *Context) Cancel()  { cancel.Call(c.handle) }
+func (c *Context) Release() { _, _, _ = release.Call(c.handle) }
+func (c *Context) Cancel()  { _, _, _ = cancel.Call(c.handle) }
 func (c *Context) ListReaders() ([]string, error) {
-	var n uint32
-	r, _, _ := list.Call(c.handle, 0, 0, uintptr(unsafe.Pointer(&n)))
-	if err := status(uint32(r)); err != nil {
+	buf, err := readerList(func(buf []uint16) (uint64, error) {
+		n := uint32(len(buf))
+		r, _, _ := list.Call(c.handle, 0, uintptr(unsafe.Pointer(unsafe.SliceData(buf))), uintptr(unsafe.Pointer(&n)))
+		return uint64(n), status(uint32(r))
+	})
+	if err != nil {
 		return nil, err
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	if n > 1<<20 {
-		return nil, errSize
-	}
-	buf := make([]uint16, n)
-	r, _, _ = list.Call(c.handle, 0, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)))
-	if err := status(uint32(r)); err != nil {
-		return nil, err
-	}
-	if n > uint32(len(buf)) {
-		return nil, errSize
 	}
 	var names []string
 	start := 0
-	for i, u := range buf[:n] {
+	for i, u := range buf {
 		if u == 0 {
 			if start == i {
 				break
@@ -107,7 +96,7 @@ func (c *Context) Transmit(id string, cmd []byte) ([]byte, error) {
 	if err = status(uint32(r)); err != nil {
 		return nil, err
 	}
-	defer disconnect.Call(card, 0)
+	defer func() { _, _, _ = disconnect.Call(card, 0) }()
 	if protocol != 1 && protocol != 2 {
 		return nil, errors.New("unsupported PC/SC protocol")
 	}

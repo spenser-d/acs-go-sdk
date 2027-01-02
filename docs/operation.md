@@ -20,7 +20,8 @@ aimsctl watch -removal-delay 1s usb "SLOT"
 aimsctl watch ble "ID"
 ```
 
-Use Ctrl+C or SIGTERM to stop the monitor. The USB name identifies a PC/SC slot.
+Use Ctrl+C or SIGTERM to stop `watch`. An interrupted `read`, `wait`, `list` or `scan` returns a nonzero exit code.
+The USB name identifies a PC/SC slot.
 A one-shot BLE command can have an empty name. Use the scan result for its advertised name.
 
 ## SDK
@@ -52,12 +53,14 @@ A card change during an outage can be invisible. Do not use observations as an e
 
 ### USB
 
-Use `WaitUSB(ctx, id)` to retry brief contact losses. The next UID can belong to a different card.
+Use `WaitUSB(ctx, id)` to retry brief contact losses and wait past an unreadable card.
+The next UID can belong to a different card. Use `ReadUSBContext` to get the first card error.
 For stationary cards use `WatchUSBWithOptions(ctx, id, USBWatchOptions{RemovalDelay: time.Second}, emit)`.
 The default removal delay is 40 ms. A longer delay can hide rapid same-card taps.
 A persistent read fault still produces a diagnostic.
 
-USB watches stop if the device disappears. List the slots again and verify the physical reader before restarting.
+USB watches stop if the driver reports that the device disappeared, including during a UID read.
+List the slots again and verify the physical reader before restarting.
 The operating system can assign the same name to another reader. Cancellation requests PC/SC cancellation.
 A native driver call can still delay return.
 
@@ -66,8 +69,10 @@ A native driver call can still delay return.
 Use one session per reader in each process. Concurrent access returns `ErrReaderBusy`.
 A one-shot read disconnects after it finishes. Use `WaitBLE` or `WatchBLE` to keep a connection while waiting.
 For repeated reads on demand, call `OpenBLE(ctx, id)` once. Call `session.Read(ctx)` for each read.
-Call `session.Close()` when you finish. A transport failure or cancellation during a command ends the session.
-Open a new session after such a failure. You can continue after a card error.
+The context that you pass to `OpenBLE` controls the full session. A transport failure or cancellation during a command ends the session.
+Call `session.Close()` when you finish or before you reopen the reader.
+A timed-out read can return before the driver finishes. `Close` waits for cleanup.
+You can continue after a card error.
 
 RSSI is the last advertisement value. The SDK does not monitor battery charge or change power settings.
 
@@ -76,6 +81,7 @@ The defaults are two seconds and 30 seconds. Discovery uses an eight-second scan
 Setup has a 15-second deadline. The command timeout is three seconds including the write.
 Native cleanup can add time. On Linux the SDK selects the first powered BlueZ adapter by path.
 
-A GET UID command requires a 24-byte write. If the reported capacity is too small, the SDK returns `ErrWriteSize`.
+A GET UID command requires a 24-byte write. The SDK checks the reported capacity before it announces a connection.
+If a watch returns `ErrWriteSize`, `ErrPermission` or `ErrUnsupported`, correct the problem before you restart it.
 Older BlueZ versions can omit the limit. In that case the SDK relies on the write result and response timeout.
 The SDK sends each frame intact. A known card error keeps the session open. A broken frame ends it.

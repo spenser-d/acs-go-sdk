@@ -13,7 +13,10 @@ const (
 	Transfer byte = 0x6f
 )
 
-const MaxBody = 4096
+const (
+	MaxBody  = 4096
+	MaxFrame = MaxBody + 9
+)
 
 // Frame returns nil if the envelope would exceed MaxBody. It uses a big-endian envelope length and a little-endian CCID length.
 // Only short APDUs on the contactless slot are needed for UID reads.
@@ -66,8 +69,15 @@ func Decode(p []byte, cmd, seq byte) (*Reply, error) {
 		return nil, errors.New("invalid CCID length")
 	}
 	want := byte(0x80)
-	if cmd == Status {
+	switch cmd {
+	case Status:
+		if n != 10 {
+			return nil, errors.New("unexpected data in CCID slot status")
+		}
 		want = 0x81
+	case PowerOn, Transfer:
+	default:
+		return nil, errors.New("unexpected CCID command")
 	}
 	// A failed ICC_MUTE on PowerOn or Transfer is a valid response.
 	// Preserve sequence tracking and let the caller reconcile card presence.

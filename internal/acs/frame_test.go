@@ -51,8 +51,29 @@ func TestDecode(t *testing.T) {
 	}
 }
 func FuzzDecode(f *testing.F) {
-	f.Add(raw("5500000a0000008100000000000002000089aa"))
-	f.Fuzz(func(t *testing.T, p []byte) { Decode(p, Status, 0) })
+	f.Add(raw("5500000a0000008100000000000002000089aa"), Status, byte(0))
+	f.Add(Frame(0x80, 255, 1, []byte{1, 2, 3, 4, 0x90, 0}), Transfer, byte(255))
+	f.Fuzz(func(t *testing.T, p []byte, cmd, seq byte) {
+		r, err := Decode(p, cmd, seq)
+		if r == nil {
+			if err == nil && len(p) >= MaxFrame {
+				t.Fatal("incomplete frame at maximum length")
+			}
+			return
+		}
+		if err != nil || len(p) != len(r.Data)+19 || len(p) > MaxFrame || r.Status > 2 || p[5] != seq || p[13] != seq || cmd == Status && len(r.Data) != 0 {
+			t.Fatal("invalid decoded reply")
+		}
+	})
+}
+
+func TestRejectUnexpectedStatusData(t *testing.T) {
+	if _, err := Decode(Frame(0x81, 0, 0, []byte{1}), Status, 0); err == nil {
+		t.Fatal("accepted data in slot status")
+	}
+	if _, err := Decode(Frame(0x80, 0, 0, nil), 0xff, 0); err == nil {
+		t.Fatal("accepted unknown command")
+	}
 }
 
 func TestLengthBoundary(t *testing.T) {

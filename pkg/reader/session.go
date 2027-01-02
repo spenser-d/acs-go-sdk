@@ -11,6 +11,7 @@ import (
 type BLESession struct {
 	requests chan readRequest
 	done     chan struct{}
+	parent   context.Context
 	cancel   context.CancelFunc
 	err      error // written by the owner before closing done
 }
@@ -38,8 +39,9 @@ func openSession(ctx context.Context, id string, connect session) (*BLESession, 
 	if err != nil {
 		return nil, err
 	}
+	s := &BLESession{requests: make(chan readRequest), done: make(chan struct{}), parent: ctx}
 	ctx, cancel := context.WithCancel(ctx)
-	s := &BLESession{requests: make(chan readRequest), done: make(chan struct{}), cancel: cancel}
+	s.cancel = cancel
 	ready := make(chan struct{})
 	// All operations, including native teardown, stay on the connection owner.
 	go func() {
@@ -55,7 +57,9 @@ func openSession(ctx context.Context, id string, connect session) (*BLESession, 
 				case <-l.lost:
 					return ErrUnavailable
 				case <-l.overflow:
-					return errors.New("BLE queue overflow")
+					return errOverflow
+				case <-l.replies:
+					return errUnsolicited
 				case req := <-s.requests:
 					if req.ctx.Err() != nil {
 						req.reply <- readResult{err: req.ctx.Err()}
@@ -69,6 +73,11 @@ func openSession(ctx context.Context, id string, connect session) (*BLESession, 
 					uid, err := l.readOnce(readCtx, startupGrace)
 					detach()
 					stop()
+					// The cancellation bridge only forwards a cancel signal.
+					// Preserve the session deadline and discard any late UID.
+					if ctx.Err() != nil {
+						uid, err = "", ctx.Err()
+					}
 					req.reply <- readResult{uid, err}
 					if err != nil && !cardFailure(err) {
 						return err
@@ -99,7 +108,8 @@ func (s *BLESession) terminalError() error {
 	return ErrUnavailable
 }
 
-// Read confirms the UID of a card on the open connection.
+// Read confirms the UID of a card on the open connection. A deadline may
+// return before native cleanup completes. Close waits for that cleanup.
 func (s *BLESession) Read(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -111,16 +121,25 @@ func (s *BLESession) Read(ctx context.Context) (string, error) {
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
+	case <-s.parent.Done():
+		return "", s.parent.Err()
 	case <-s.done:
 		return "", s.terminalError()
 	case s.requests <- req:
 	}
-	// The owner answers each accepted request before leaving the session.
-	result := <-req.reply
-	if ctx.Err() != nil {
+	// The buffered reply lets the owner finish even if a native call outlives
+	// the caller. The owner retains the reader until teardown completes.
+	select {
+	case <-ctx.Done():
 		return "", ctx.Err()
+	case <-s.parent.Done():
+		return "", s.parent.Err()
+	case result := <-req.reply:
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return result.uid, result.err
 	}
-	return result.uid, result.err
 }
 
 // Close cancels pending work and waits until native teardown is complete.

@@ -178,7 +178,9 @@ func TestBLEFlapping(t *testing.T) {
 				cancel()
 				return ctx.Err()
 			}
-			return run(&link{connected: func() (bool, error) { return false, nil }}, Device{})
+			return run(&link{write: func(context.Context, []byte) (int, error) {
+				return 0, errors.New("write failed")
+			}}, Device{})
 		}
 		err := reconnect(ctx, "test", func(Event) {}, connect)
 		if !errors.Is(err, context.Canceled) || !slices.Equal(times, []int64{0, 250, 750, 1750, 3750, 5750}) {

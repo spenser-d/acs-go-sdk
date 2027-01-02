@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/spenser-d/acs-go-sdk/internal/acs"
 )
 
 // Each backend owns its native handles from creation through teardown. Calls
@@ -97,6 +99,9 @@ func openWith(ctx context.Context, id string, scan scanFunc, connect connectFunc
 		if err := l.check(ctx); err != nil {
 			return err
 		}
+		if err := checkWriteSize(l.capacity, len(acs.Frame(acs.Transfer, 0, 0, getUID()))); err != nil {
+			return err
+		}
 		return run(l, d)
 	})
 }
@@ -115,6 +120,10 @@ func (l *link) disconnected() {
 func (l *link) receive(ch int, data []byte) {
 	switch ch {
 	case 2:
+		if len(data) == 0 || len(data) > acs.MaxFrame {
+			l.disconnected()
+			return
+		}
 		select {
 		case l.replies <- append([]byte(nil), data...):
 		default:

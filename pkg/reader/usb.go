@@ -33,15 +33,15 @@ func supported(name string) bool {
 func state(s scard.StateFlag) string {
 	switch {
 	case s&(scard.StateUnknown|scard.StateUnavailable) != 0:
-		return "unavailable"
+		return StateUnavailable
 	case s&scard.StateMute != 0:
-		return "unresponsive"
+		return StateUnresponsive
 	case s&scard.StateEmpty != 0:
-		return "empty"
+		return StateEmpty
 	case s&scard.StatePresent != 0:
-		return "present"
+		return StatePresent
 	}
-	return "unknown"
+	return StateUnknown
 }
 
 type usbContext interface {
@@ -101,6 +101,11 @@ func listSlots(ctx context.Context, c usbContext) ([]Device, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if errors.Is(e, scard.ErrUnknownReader) || errors.Is(e, scard.ErrReaderUnavailable) {
+			// A slot can disappear between enumeration and the status call.
+			// Keep the other readers usable.
+			continue
+		}
 		if e != nil {
 			return nil, usbError(e)
 		}
@@ -148,7 +153,10 @@ func ReadUSBContext(ctx context.Context, id string) (string, error) {
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	slot := &pcscSlot{ctx: c, id: id}
+	return readSlot(ctx, &pcscSlot{ctx: c, id: id})
+}
+
+func readSlot(ctx context.Context, slot slotSource) (string, error) {
 	flags, err := slot.next(0)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -157,14 +165,19 @@ func ReadUSBContext(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	switch s := state(flags); s {
-	case "empty":
+	case StateEmpty:
 		return "", ErrNoCard
-	case "unavailable":
+	case StateUnavailable:
 		return "", ErrUnavailable
-	case "present":
-		value, err := slot.read(ctx)
-		if err != nil {
-			return "", err
+	case StateUnresponsive:
+		return "", fmt.Errorf("%w: slot %s", ErrCard, s)
+	case StatePresent:
+		value, readErr := slot.read(ctx)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if readErr != nil && !cardFailure(readErr) && !transientUSB(readErr) {
+			return "", readErr
 		}
 		stable, err := stillPresent(ctx, slot, flags>>16)
 		if err != nil {
@@ -172,6 +185,9 @@ func ReadUSBContext(ctx context.Context, id string) (string, error) {
 		}
 		if !stable {
 			return "", ErrUnstable
+		}
+		if readErr != nil {
+			return "", readErr
 		}
 		return value, nil
 	default:
@@ -197,13 +213,18 @@ func waitUSB(ctx context.Context, read func() (string, error)) (string, error) {
 		if err == nil {
 			return v, nil
 		}
-		if !errors.Is(err, ErrNoCard) && !errors.Is(err, ErrUnstable) && !transientUSB(err) {
+		transient := transientUSB(err)
+		if !cardFailure(err) && !transient {
 			return "", err
+		}
+		delay := 100 * time.Millisecond
+		if errors.Is(err, ErrCard) && !transient {
+			delay = recoveryInterval
 		}
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -250,7 +271,8 @@ func (s *pcscSlot) next(wait time.Duration) (scard.StateFlag, error) {
 	return s.current, nil
 }
 
-// Discard both successes and errors if they belong to an earlier placement.
+// A placement change invalidates the sample. Losing the reader invalidates
+// the slot itself, even if a device with the same name immediately appears.
 func stillPresent(ctx context.Context, slot slotSource, counter scard.StateFlag) (bool, error) {
 	fresh, err := slot.next(0)
 	if ctx.Err() != nil {
@@ -259,7 +281,10 @@ func stillPresent(ctx context.Context, slot slotSource, counter scard.StateFlag)
 	if err != nil {
 		return false, err
 	}
-	return state(fresh) == "present" && fresh>>16 == counter, nil
+	if state(fresh) == StateUnavailable {
+		return false, ErrUnavailable
+	}
+	return state(fresh) == StatePresent && fresh>>16 == counter, nil
 }
 
 // WatchUSB reports confirmed transitions and stops if a slot disappears.
@@ -306,12 +331,19 @@ func watchSlot(ctx context.Context, id string, slot slotSource, emit func(Event)
 
 func watchSlotDelay(ctx context.Context, id string, slot slotSource, emit func(Event), removalDelay time.Duration) error {
 	const reconcile = 200 * time.Millisecond
-	d := Device{Transport: "pcsc", Name: id, ID: id}
+	d := Device{Transport: TransportUSB, Name: id, ID: id}
 	p := presence{emit: func(e Event) {
 		if ctx.Err() == nil {
 			emit(e)
 		}
 	}}
+	stop := func(err error) error {
+		if errors.Is(err, ErrUnavailable) {
+			d.State = StateUnavailable
+			p.emit(newEvent(d, "", err))
+		}
+		return err
+	}
 	var previous string
 	var counter scard.StateFlag
 	var changed, nextRead, failedSince time.Time
@@ -322,7 +354,7 @@ func watchSlotDelay(ctx context.Context, id string, slot slotSource, emit func(E
 			return ctx.Err()
 		}
 		if err != nil {
-			return err
+			return stop(err)
 		}
 		now := time.Now()
 		wait = reconcile
@@ -333,18 +365,16 @@ func watchSlotDelay(ctx context.Context, id string, slot slotSource, emit func(E
 			nextRead = time.Time{}
 		}
 		switch current {
-		case "unavailable":
-			d.State = current
-			p.emit(newEvent(d, "", nil))
-			return ErrUnavailable
-		case "empty":
+		case StateUnavailable:
+			return stop(ErrUnavailable)
+		case StateEmpty:
 			failedSince = time.Time{}
 			if p.known && p.uid != "" && now.Sub(changed) < removalDelay {
 				wait = min(reconcile, removalDelay-now.Sub(changed))
 				continue
 			}
 			p.report(d, "", nil)
-		case "present":
+		case StatePresent:
 			if !transition && now.Before(nextRead) {
 				continue
 			}
@@ -352,17 +382,17 @@ func watchSlotDelay(ctx context.Context, id string, slot slotSource, emit func(E
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if errors.Is(readErr, ErrUnavailable) {
+				return stop(readErr)
+			}
 			stable, e := stillPresent(ctx, slot, counter)
 			if e != nil {
-				return e
+				return stop(e)
 			}
 			if !stable {
 				previous = ""
 				wait = 0
 				continue
-			}
-			if errors.Is(readErr, ErrUnavailable) {
-				return readErr
 			}
 			if errors.Is(readErr, errUSB6300) && p.uid != "" && removalDelay > settle {
 				if failedSince.IsZero() {

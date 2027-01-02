@@ -50,8 +50,8 @@ var (
 	ErrCard        = errors.New("card command failed")
 	ErrUnavailable = errors.New("reader unavailable")
 	ErrUnsupported = errors.New("unsupported reader or transport")
-	ErrBluetooth   = errors.New("Bluetooth unavailable")
-	ErrPermission  = errors.New("Bluetooth access denied")
+	ErrBluetooth   = errors.New("BLE unavailable")
+	ErrPermission  = errors.New("BLE access denied")
 	ErrWriteSize   = errors.New("BLE write capacity too small")
 )
 
@@ -64,6 +64,10 @@ func (e APDUError) Unwrap() error { return ErrCard }
 const errUSB6300 APDUError = 0x6300
 
 func getUID() []byte { return []byte{0xff, 0xca, 0, 0, 0} }
+
+func cardFailure(err error) bool {
+	return errors.Is(err, ErrCard) || errors.Is(err, ErrUnstable) || errors.Is(err, ErrNoCard)
+}
 
 func uid(data []byte) (string, error) {
 	n := len(data)

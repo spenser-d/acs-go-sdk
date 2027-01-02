@@ -12,10 +12,13 @@ int acsWrite(void *, const void *, int);
 import "C"
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/cgo"
 	"time"
 	"unsafe"
+
+	"github.com/spenser-d/acs-go-sdk/internal/acs"
 )
 
 type appleRadio struct {
@@ -37,6 +40,10 @@ func acsEvent(handle C.uintptr_t, kind C.int, id, name *C.char, data unsafe.Poin
 		default:
 		}
 	case 2, 3:
+		if n <= 0 || n > acs.MaxFrame || data == nil {
+			r.l.disconnected()
+			return
+		}
 		r.l.receive(int(kind), C.GoBytes(data, n))
 	default:
 		cause := ErrBluetooth
@@ -45,6 +52,9 @@ func acsEvent(handle C.uintptr_t, kind C.int, id, name *C.char, data unsafe.Poin
 		}
 		if kind == 5 {
 			cause = ErrUnavailable
+		}
+		if kind == 7 {
+			cause = ErrUnsupported
 		}
 		select {
 		case r.fail <- fmt.Errorf("%w: %s", cause, C.GoString(name)):
@@ -106,6 +116,16 @@ func appleRun(ctx context.Context, id string, r *appleRadio, run func() error) e
 				}
 			}
 		}
-		return run()
+		err := run()
+		if errors.Is(err, ErrUnavailable) {
+			// A disconnect signal can also indicate a revoked permission,
+			// lost service, or powered-off adapter. Keep the native cause.
+			select {
+			case cause := <-r.fail:
+				return cause
+			default:
+			}
+		}
+		return err
 	}
 }

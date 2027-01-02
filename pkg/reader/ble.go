@@ -29,7 +29,12 @@ type link struct {
 }
 
 // ErrReaderBusy indicates that this process already owns the BLE reader.
-var ErrReaderBusy = errors.New("Bluetooth reader already in use")
+var ErrReaderBusy = errors.New("BLE reader already in use")
+
+var (
+	errOverflow    = errors.New("BLE queue overflow")
+	errUnsolicited = errors.New("unexpected BLE reply outside command")
+)
 
 var owners sync.Map
 
@@ -49,7 +54,8 @@ func claimBLE(ctx context.Context, id string) (func(), error) {
 	return func() { owners.Delete(key) }, nil
 }
 
-// An overflow invalidates even a complete reply waiting in the queue.
+// Called only between commands. No response bytes are valid before a write
+// or after a complete reply, even if their sequence number happens to match.
 func (l *link) check(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -58,10 +64,19 @@ func (l *link) check(ctx context.Context) error {
 	case <-l.lost:
 		return ErrUnavailable
 	case <-l.overflow:
-		return errors.New("BLE queue overflow")
+		return errOverflow
+	case <-l.replies:
+		return errUnsolicited
 	default:
 		return nil
 	}
+}
+
+func checkWriteSize(capacity, required int) error {
+	if capacity > 0 && required > capacity {
+		return fmt.Errorf("%w: need %d bytes, have %d", ErrWriteSize, required, capacity)
+	}
+	return nil
 }
 
 // Each session has one owner. On any protocol error discard the connection.
@@ -75,7 +90,7 @@ func (l *link) command(ctx context.Context, cmd byte, data []byte) (*acs.Reply, 
 			return nil, err
 		}
 		if !ok {
-			return nil, errors.New("Bluetooth reader disconnected")
+			return nil, ErrUnavailable
 		}
 	}
 	if err := l.check(ctx); err != nil {
@@ -85,8 +100,8 @@ func (l *link) command(ctx context.Context, cmd byte, data []byte) (*acs.Reply, 
 	if len(p) == 0 {
 		return nil, errors.New("invalid ACS frame size")
 	}
-	if l.capacity > 0 && len(p) > l.capacity {
-		return nil, fmt.Errorf("%w: need %d bytes, have %d", ErrWriteSize, len(p), l.capacity)
+	if err := checkWriteSize(l.capacity, len(p)); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -109,10 +124,10 @@ func (l *link) command(ctx context.Context, cmd byte, data []byte) (*acs.Reply, 
 		case <-l.lost:
 			return nil, ErrUnavailable
 		case <-l.overflow:
-			return nil, errors.New("BLE queue overflow")
+			return nil, errOverflow
 		case part := <-l.replies:
-			if len(part) == 0 {
-				return nil, errors.New("empty BLE reply fragment")
+			if len(part) == 0 || len(part) > acs.MaxFrame-len(buf) {
+				return nil, errors.New("invalid BLE reply fragment size")
 			}
 			buf = append(buf, part...)
 			r, err := acs.Decode(buf, cmd, l.seq)
@@ -144,10 +159,6 @@ func cardStatus(r *acs.Reply) error {
 		return fmt.Errorf("%w: card did not respond", ErrCard)
 	}
 	return nil
-}
-
-func cardFailure(err error) bool {
-	return errors.Is(err, ErrCard) || errors.Is(err, ErrUnstable) || errors.Is(err, ErrNoCard)
 }
 
 // Activate once. Repeated power cycles could change a randomized identifier.
@@ -197,11 +208,11 @@ func (l *link) status(ctx context.Context, grace time.Duration) (byte, error) {
 		case <-l.lost:
 			return 0, ErrUnavailable
 		case <-l.overflow:
-			return 0, errors.New("BLE queue overflow")
-		case ev := <-l.events:
-			if ev != 3 {
-				continue
-			}
+			return 0, errOverflow
+		case <-l.replies:
+			return 0, errUnsolicited
+		case <-l.events:
+			// A removal and the next insertion can share one wakeup.
 		case <-timer.C:
 			expired = true
 		}
@@ -320,7 +331,9 @@ func (l *link) watchInterval(ctx context.Context, d Device, p *presence, poll ti
 		case <-l.lost:
 			return ErrUnavailable
 		case <-l.overflow:
-			return errors.New("BLE queue overflow")
+			return errOverflow
+		case <-l.replies:
+			return errUnsolicited
 		case <-time.After(delay):
 		case <-l.events:
 		}
@@ -377,7 +390,7 @@ func reconnectWith(ctx context.Context, id string, emit func(Event), connect ses
 		if ctx.Err() != nil {
 			return
 		}
-		if e.State != "read_error" {
+		if e.State != StateReadError {
 			delay = initialDelay
 		}
 		emit(e)
@@ -389,12 +402,11 @@ func reconnectWith(ctx context.Context, id string, emit func(Event), connect ses
 				return ctx.Err()
 			}
 			device = d
-			d.State = "connected"
+			d.State = StateConnected
 			emit(newEvent(d, "", nil))
 			// Keep the last advertised name, ID and RSSI across reconnects.
-			if p.known {
-				p.resuming = true
-			}
+			p.resuming = p.known
+			p.failed = false // Report the first fault on each new connection.
 			return l.watchInterval(ctx, d, &p, opts.PollInterval)
 		})
 		if ctx.Err() != nil {
@@ -403,28 +415,26 @@ func reconnectWith(ctx context.Context, id string, emit func(Event), connect ses
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, ErrWriteSize) || errors.Is(err, ErrPermission) {
+		if errors.Is(err, ErrWriteSize) || errors.Is(err, ErrPermission) || errors.Is(err, ErrUnsupported) {
 			return err
 		}
 		device.State = StateRetrying
 		emit(newEvent(device, "", err))
+		offline := errors.Is(err, ErrUnavailable) || errors.Is(err, ErrBluetooth)
+		ceiling := 2 * time.Second
+		if offline {
+			ceiling = opts.MaxOfflineBackoff
+		}
+		delay = min(delay, ceiling)
 		pause := delay
-		if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrBluetooth) {
-			pause = min(delay, opts.MaxOfflineBackoff)
-			if pause >= 4 {
-				pause -= rand.N(pause / 4)
-			}
+		if offline && pause >= 4 {
+			pause -= rand.N(pause / 4)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(pause):
 		}
-		ceiling := 2 * time.Second
-		if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrBluetooth) {
-			ceiling = opts.MaxOfflineBackoff
-		}
-		delay = min(delay, ceiling)
 		delay += min(delay, ceiling-delay)
 	}
 	return ctx.Err()

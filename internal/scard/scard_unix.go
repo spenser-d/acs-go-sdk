@@ -57,24 +57,15 @@ func (c *Context) Release() { C.SCardReleaseContext(c.handle) }
 func (c *Context) Cancel()  { C.SCardCancel(c.handle) }
 
 func (c *Context) ListReaders() ([]string, error) {
-	var n C.DWORD
-	if err := status(uint32(C.SCardListReaders(c.handle, nil, nil, &n))); err != nil {
+	buf, err := readerList(func(buf []byte) (uint64, error) {
+		n := C.DWORD(len(buf))
+		r := C.SCardListReaders(c.handle, nil, (*C.char)(unsafe.Pointer(unsafe.SliceData(buf))), &n)
+		return uint64(n), status(uint32(r))
+	})
+	if err != nil {
 		return nil, err
 	}
-	if n == 0 {
-		return nil, nil
-	}
-	if n > 1<<20 {
-		return nil, errSize
-	}
-	buf := make([]byte, n)
-	if err := status(uint32(C.SCardListReaders(c.handle, nil, (*C.char)(unsafe.Pointer(&buf[0])), &n))); err != nil {
-		return nil, err
-	}
-	if n > C.DWORD(len(buf)) {
-		return nil, errSize
-	}
-	names := strings.TrimRight(string(buf[:n]), "\x00")
+	names := strings.TrimRight(string(buf), "\x00")
 	if names == "" {
 		return nil, nil
 	}

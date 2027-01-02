@@ -107,7 +107,7 @@ func TestReplayUSB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	records := map[string][]observation{}
 	dec := json.NewDecoder(f)
 	for dec.More() {
@@ -151,7 +151,9 @@ func TestUSBRecoveryWithoutStateChange(t *testing.T) {
 			{MS: 3400, State: "empty"}, {MS: 3600, State: "present", Tag: 1},
 		}}
 		var got []string
-		watchSlot(ctx, "usb", s, func(e Event) { got = append(got, e.State+e.UID) })
+		if err := watchSlot(ctx, "usb", s, func(e Event) { got = append(got, e.State+e.UID) }); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
 		if !slices.Equal(got, []string{"read_error", "present1", "empty", "present1"}) {
 			t.Fatal(got)
 		}
@@ -227,7 +229,9 @@ func TestCoalescedUSBChange(t *testing.T) {
 			{MS: 0, State: "present", Tag: 1}, {MS: 1000, State: "present", Tag: 2},
 		}}
 		var events []string
-		watchSlot(ctx, "USB", slot, func(e Event) { events = append(events, e.State+e.UID) })
+		if err := watchSlot(ctx, "USB", slot, func(e Event) { events = append(events, e.State+e.UID) }); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
 		if !slices.Equal(events, []string{"present1", "empty", "present2"}) {
 			t.Fatal(events)
 		}

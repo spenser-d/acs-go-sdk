@@ -17,6 +17,12 @@ func TestUsage(t *testing.T) {
 	if err := run(context.Background(), []string{"--help"}, &out); err != nil || !strings.Contains(out.String(), "watch") {
 		t.Fatal(err)
 	}
+	for _, action := range []string{"read", "wait", "watch"} {
+		out.Reset()
+		if err := run(t.Context(), []string{action, "--help"}, &out); err != nil || !strings.Contains(out.String(), action) {
+			t.Fatal(action, err)
+		}
+	}
 	for _, args := range [][]string{nil, {"read"}, {"read", "ble", ""}, {"watch", "bad", "reader"}, {"write", "usb", "name"}} {
 		if run(context.Background(), args, &out) == nil {
 			t.Fatal(args)

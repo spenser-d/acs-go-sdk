@@ -102,7 +102,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func monitor(parent context.Context, duration time.Duration, targets []target, out io.Writer) error {
-	ctx, cancel := context.WithTimeout(parent, duration)
+	complete := errors.New("monitoring window complete")
+	ctx, cancel := context.WithTimeoutCause(parent, duration, complete)
 	defer cancel()
 	start := time.Now()
 	tags := map[string]int{}
@@ -117,12 +118,10 @@ func monitor(parent context.Context, duration time.Duration, targets []target, o
 			failure = fmt.Errorf("%s: %w", label, cause)
 			cancel()
 		}
-		switch e.State {
-		case reader.StateEmpty, reader.StatePresent, reader.StateRecovered:
-			observed[label] = true
-		case reader.StateRetrying, reader.StateReadError, reader.StateUnavailable:
-			observed[label] = false
-		}
+		healthy := e.State == reader.StateRecovered ||
+			e.State == reader.StateEmpty && e.UID == "" ||
+			e.State == reader.StatePresent && e.UID != ""
+		observed[label] = healthy && e.Err == nil && e.Error == ""
 		if e.UID != "" && tags[e.UID] == 0 {
 			tags[e.UID] = len(tags) + 1
 		}
@@ -145,7 +144,14 @@ func monitor(parent context.Context, duration time.Duration, targets []target, o
 		})
 	}
 	wg.Wait()
-	if failure == nil && parent.Err() == nil {
+	if failure == nil && context.Cause(ctx) != complete {
+		err := ctx.Err()
+		if err == nil {
+			err = errors.New("monitor stopped before deadline")
+		}
+		log("all", reader.Event{Device: reader.Device{State: "failed"}, Error: err.Error()}, err)
+	}
+	if failure == nil {
 		for _, r := range targets {
 			if !observed[r.label] {
 				err := errors.New("no healthy final snapshot")

@@ -24,7 +24,7 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libpcsclite-dev pkg-config dbus-daemon
       - run: go mod verify
       - run: go mod tidy -diff
       - run: go build ./...

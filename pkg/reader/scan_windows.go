@@ -17,6 +17,7 @@ import (
 	gatt "github.com/saltosystems/winrt-go/windows/devices/bluetooth/genericattributeprofile"
 	"github.com/saltosystems/winrt-go/windows/foundation"
 	"github.com/saltosystems/winrt-go/windows/storage/streams"
+	"github.com/spenser-d/acs-go-sdk/internal/acs"
 	"golang.org/x/sys/windows"
 )
 
@@ -36,7 +37,10 @@ func apartment() (func(), error) {
 		runtime.UnlockOSThread()
 		return nil, ole.NewError(hr)
 	}
-	return func() { uninit.Call(); runtime.UnlockOSThread() }, nil
+	return func() {
+		_, _, _ = uninit.Call()
+		runtime.UnlockOSThread()
+	}, nil
 }
 
 func handler(sender, args string, fn func(unsafe.Pointer)) *foundation.TypedEventHandler {
@@ -50,7 +54,8 @@ func handler(sender, args string, fn func(unsafe.Pointer)) *foundation.TypedEven
 
 // Only the scanner's owner calls Start, Stop or Release. Callbacks just
 // deliver observations. An aborted watcher cannot strand a channel receive.
-func nativeScan(ctx context.Context, visit func(Device)) error {
+func nativeScan(ctx context.Context, visit func(Device)) (err error) {
+	defer func() { err = winError(err) }()
 	finish, err := apartment()
 	if err != nil {
 		return err
@@ -86,16 +91,18 @@ func nativeScan(ctx context.Context, visit func(Device)) error {
 		rssi, _ := a.GetRawSignalStrengthInDBm()
 		visit(Device{ID: strings.ToUpper(mac.String()), Name: name, RSSI: rssi})
 	})
-	defer h.Release()
+	// Release via the COM vtable so winrt-go also retires the delegate
+	// from its native callback registry on the last reference.
+	defer h.IUnknown.Release()
 	tok, err := w.AddReceived(h)
 	if err != nil {
 		return err
 	}
-	defer w.RemoveReceived(tok)
+	defer func() { _ = winRemove(&w.IUnknown, adv.GUIDiBluetoothLEAdvertisementWatcher, removeReceived, tok) }()
 	if err = w.Start(); err != nil {
 		return err
 	}
-	defer w.Stop()
+	defer func() { _ = w.Stop() }()
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -212,6 +219,9 @@ func winService(ctx context.Context, dev *bluetooth.BluetoothLEDevice) (*gatt.Ga
 	if err != nil {
 		return nil, err
 	}
+	if list == nil {
+		return nil, ErrUnavailable
+	}
 	defer list.Release()
 	count, err := list.GetSize()
 	if err != nil {
@@ -245,6 +255,9 @@ func winUUID(n int) windows.GUID {
 }
 
 func winChars(ctx context.Context, srv *gatt.GattDeviceService, chars *[4]*gatt.GattCharacteristic) error {
+	if err := winRequire(&srv.IUnknown, gatt.GUIDiGattDeviceService3); err != nil {
+		return err
+	}
 	op, err := srv.GetCharacteristicsWithCacheModeAsync(bluetooth.BluetoothCacheModeUncached)
 	if err != nil {
 		return err
@@ -260,6 +273,9 @@ func winChars(ctx context.Context, srv *gatt.GattDeviceService, chars *[4]*gatt.
 	list, err := result.GetCharacteristics()
 	if err != nil {
 		return err
+	}
+	if list == nil {
+		return ErrUnavailable
 	}
 	defer list.Release()
 	count, err := list.GetSize()
@@ -296,6 +312,13 @@ func winChars(ctx context.Context, srv *gatt.GattDeviceService, chars *[4]*gatt.
 			return fmt.Errorf("%w: ACS characteristic missing", ErrUnavailable)
 		}
 	}
+	props, err := chars[1].GetCharacteristicProperties()
+	if err != nil {
+		return err
+	}
+	if props&gatt.GattCharacteristicPropertiesWriteWithoutResponse == 0 {
+		return fmt.Errorf("%w: missing write without response", ErrUnsupported)
+	}
 	return nil
 }
 
@@ -304,15 +327,22 @@ func winReceive(p unsafe.Pointer) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if buf == nil {
+		return nil, ErrUnavailable
+	}
 	defer buf.Release()
+	return winReadBuffer(buf)
+}
+
+func winReadBuffer(buf *streams.IBuffer) ([]byte, error) {
 	n, err := buf.GetLength()
 	if err != nil {
 		return nil, err
 	}
-	if n == 0 {
+	if n == 0 || n > acs.MaxFrame {
 		return nil, ErrUnavailable
 	}
-	r, err := streams.DataReaderFromBuffer(buf)
+	r, err := winFromObject[streams.DataReader]("Windows.Storage.Streams.DataReader", streams.GUIDiDataReaderStatics, unsafe.Pointer(buf))
 	if err != nil {
 		return nil, err
 	}
@@ -342,12 +372,12 @@ func winSubscribe(ctx context.Context, c *gatt.GattCharacteristic, l *link, inde
 	})
 	tok, err := c.AddValueChanged(h)
 	if err != nil {
-		h.Release()
+		h.IUnknown.Release()
 		return nil, err
 	}
 	cleanup := func() {
-		_ = c.RemoveValueChanged(tok)
-		h.Release()
+		_ = winRemove(&c.IUnknown, gatt.GUIDiGattCharacteristic, removeChanged, tok)
+		h.IUnknown.Release()
 		off, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
 		op, e := c.WriteClientCharacteristicConfigurationDescriptorAsync(gatt.GattClientCharacteristicConfigurationDescriptorValueNone)
@@ -372,6 +402,7 @@ func winWrite(ctx context.Context, c *gatt.GattCharacteristic, data []byte) (int
 		return 0, err
 	}
 	defer w.Release()
+	defer func() { _ = w.Close() }()
 	if err = w.WriteBytes(uint32(len(data)), data); err != nil {
 		return 0, err
 	}
@@ -390,7 +421,8 @@ func winWrite(ctx context.Context, c *gatt.GattCharacteristic, data []byte) (int
 	return len(data), nil
 }
 
-func nativeConnect(ctx context.Context, d Device, l *link, run func() error) error {
+func nativeConnect(ctx context.Context, d Device, l *link, run func() error) (err error) {
+	defer func() { err = winError(err) }()
 	mac, err := net.ParseMAC(d.ID)
 	if err != nil || len(mac) != 6 {
 		return ErrUnavailable
@@ -404,7 +436,7 @@ func nativeConnect(ctx context.Context, d Device, l *link, run func() error) err
 		return err
 	}
 	defer finish()
-	op, err := bluetooth.BluetoothLEDeviceFromBluetoothAddressAsync(address)
+	op, err := winFromAddress(address)
 	if err != nil {
 		return err
 	}
@@ -413,13 +445,19 @@ func nativeConnect(ctx context.Context, d Device, l *link, run func() error) err
 		return err
 	}
 	defer dev.Release()
-	defer dev.Close()
+	defer func() { _ = dev.Close() }()
+	if err = winRequire(&dev.IUnknown, bluetooth.GUIDiBluetoothLEDevice3, bluetooth.GUIDiBluetoothLEDevice4); err != nil {
+		return err
+	}
 	id, err := dev.GetBluetoothDeviceId()
 	if err != nil {
 		return err
 	}
+	if id == nil {
+		return ErrUnavailable
+	}
 	defer id.Release()
-	op, err = gatt.GattSessionFromDeviceIdAsync(id)
+	op, err = winFromObject[foundation.IAsyncOperation]("Windows.Devices.Bluetooth.GenericAttributeProfile.GattSession", gatt.GUIDiGattSessionStatics, unsafe.Pointer(id))
 	if err != nil {
 		return err
 	}
@@ -428,17 +466,17 @@ func nativeConnect(ctx context.Context, d Device, l *link, run func() error) err
 		return err
 	}
 	defer session.Release()
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	if err = session.SetMaintainConnection(true); err != nil {
 		return err
 	}
-	defer session.SetMaintainConnection(false)
+	defer func() { _ = session.SetMaintainConnection(false) }()
 	srv, err := winService(ctx, dev)
 	if err != nil {
 		return err
 	}
 	defer srv.Release()
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 	var chars [4]*gatt.GattCharacteristic
 	defer func() {
 		for _, ch := range chars {
@@ -450,6 +488,25 @@ func nativeConnect(ctx context.Context, d Device, l *link, run func() error) err
 	if err = winChars(ctx, srv, &chars); err != nil {
 		return err
 	}
+	// ConnectionStatusChanged has an optional, generally nil, event argument.
+	// Use the borrowed sender, never the owner's device after teardown.
+	iid := winrt.ParameterizedInstanceGUID(foundation.GUIDTypedEventHandler, bluetooth.SignatureBluetoothLEDevice, "cinterface(IInspectable)")
+	h := foundation.NewTypedEventHandler(ole.NewGUID(iid), func(_ *foundation.TypedEventHandler, sender, _ unsafe.Pointer) {
+		if sender == nil {
+			l.disconnected()
+			return
+		}
+		st, e := (*bluetooth.BluetoothLEDevice)(sender).GetConnectionStatus()
+		if e != nil || st != bluetooth.BluetoothConnectionStatusConnected {
+			l.disconnected()
+		}
+	})
+	defer h.IUnknown.Release()
+	tok, err := dev.AddConnectionStatusChanged(h)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = winRemove(&dev.IUnknown, bluetooth.GUIDiBluetoothLEDevice, removeStatus, tok) }()
 	for i := 2; i <= 3; i++ {
 		closeSub, e := winSubscribe(ctx, chars[i], l, i)
 		if e != nil {
@@ -457,15 +514,24 @@ func nativeConnect(ctx context.Context, d Device, l *link, run func() error) err
 		}
 		defer closeSub()
 	}
+	mtu, err := session.GetMaxPduSize()
+	if err != nil {
+		return err
+	}
+	l.capacity = payloadSize(mtu)
+	if l.capacity == 0 {
+		return ErrWriteSize
+	}
 	l.write = func(ctx context.Context, data []byte) (int, error) {
 		mtu, e := session.GetMaxPduSize()
 		if e != nil {
-			return 0, e
+			return 0, winError(e)
 		}
 		if max := payloadSize(mtu); len(data) > max {
 			return 0, fmt.Errorf("%w: need %d bytes, have %d", ErrWriteSize, len(data), max)
 		}
-		return winWrite(ctx, chars[1], data)
+		n, e := winWrite(ctx, chars[1], data)
+		return n, winError(e)
 	}
 	return run()
 }

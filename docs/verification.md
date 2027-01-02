@@ -14,14 +14,21 @@ Use non-sensitive test cards with stable UIDs. Keep card identifiers out of publ
 8. Disconnect Bluetooth and restore it. Confirm recovery without counting a stationary card twice.
 9. Unplug a USB reader. Expect a failed run. Verify a nonzero exit code. Select the correct slot before restarting.
 10. Repeat with sleep, resume and rapid cancellation during discovery and setup. Check the next scan and read.
-11. Test an ATT MTU of 23 and a write capacity of at least 24 bytes. Check for a capacity error or a complete UID.
+11. Test an ATT MTU of 23. Expect `ErrWriteSize` if the driver reports a 20-byte limit.
+    Repeat with a write capacity of at least 24 bytes. Check for a complete UID.
 12. Repeat the stationary test overnight. Track memory, goroutines, D-Bus subscriptions and Windows handles after warm-up.
 13. Compare every transition with the independent log. Investigate missed changes, duplicates and persistent resource growth.
 
 The default harness uses two ACR122U slots and one BLE reader. Repeat `-usb "SLOT"` to select specific USB readers instead.
 With explicit USB slots, BLE is optional. The harness assigns temporary tag numbers in memory.
-A watcher failure, output error or missing healthy snapshot at the deadline fails the run.
+An interruption, watcher failure, output error or missing healthy snapshot at the deadline fails the run.
 A zero exit code alone cannot establish tap accuracy.
+
+## Automated checks without readers
+
+On Linux, install `dbus-daemon` to run `TestBlueZPrivateBus`. It starts a private bus and simulates the reader.
+On Windows, the tests check the event token and pass data through a WinRT buffer.
+These tests run with `go test ./...` on their respective platforms.
 
 ## Optional native checks
 

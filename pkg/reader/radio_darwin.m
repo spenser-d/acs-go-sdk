@@ -11,6 +11,7 @@
 @property(nonatomic,strong) NSUUID *target;
 @property(nonatomic,strong) CBPeripheral *peer;
 @property(nonatomic,strong) CBCharacteristic *tx, *rx, *events;
+@property(nonatomic) BOOL failed;
 @end
 
 static CBUUID *acsUUID(int n) {
@@ -19,6 +20,8 @@ static CBUUID *acsUUID(int n) {
 
 @implementation ACSRadio
 - (void)fail:(int)kind reason:(NSString *)reason {
+    if (_failed) return;
+    _failed = YES;
     if (_token) acsEvent(_token,kind,NULL,(char *)reason.UTF8String,NULL,0);
 }
 - (void)centralManagerDidUpdateState:(CBCentralManager *)cm {
@@ -27,7 +30,7 @@ static CBUUID *acsUUID(int n) {
     case CBManagerStateUnknown: return;
     case CBManagerStateUnauthorized: [self fail:4 reason:@"access denied"]; return;
     case CBManagerStatePoweredOff: [self fail:6 reason:@"powered off"]; return;
-    case CBManagerStateUnsupported: [self fail:6 reason:@"unsupported"]; return;
+    case CBManagerStateUnsupported: [self fail:7 reason:@"BLE unsupported"]; return;
     case CBManagerStatePoweredOn: break;
     default: [self fail:6 reason:@"resetting"]; return;
     }
@@ -57,6 +60,16 @@ static CBUUID *acsUUID(int n) {
 - (void)centralManager:(CBCentralManager *)cm didDisconnectPeripheral:(CBPeripheral *)p error:(NSError *)err {
     [self fail:5 reason:@"disconnected"];
 }
+- (void)peripheral:(CBPeripheral *)p didModifyServices:(NSArray<CBService *> *)invalidated {
+    if (!_token || p != _peer) return;
+    for (CBService *s in invalidated) {
+        if ([s.UUID isEqual:acsUUID(0)]) {
+            _tx = _rx = _events = nil;
+            [self fail:5 reason:@"ACS service invalidated"];
+            return;
+        }
+    }
+}
 - (void)peripheral:(CBPeripheral *)p didDiscoverServices:(NSError *)err {
     if (!_token) return;
     if (!err) for (CBService *s in p.services) {
@@ -74,8 +87,11 @@ static CBUUID *acsUUID(int n) {
         if ([ch.UUID isEqual:acsUUID(2)]) _rx = ch;
         if ([ch.UUID isEqual:acsUUID(3)]) _events = ch;
     }
-    if (err || !(_tx.properties & CBCharacteristicPropertyWriteWithoutResponse) || !_rx || !_events) {
+    if (err || !_tx || !_rx || !_events) {
         [self fail:5 reason:@"ACS characteristics unavailable"]; return;
+    }
+    if (!(_tx.properties & CBCharacteristicPropertyWriteWithoutResponse)) {
+        [self fail:7 reason:@"write without response unavailable"]; return;
     }
     [p setNotifyValue:YES forCharacteristic:_rx];
     [p setNotifyValue:YES forCharacteristic:_events];
@@ -90,8 +106,10 @@ static CBUUID *acsUUID(int n) {
 - (void)peripheral:(CBPeripheral *)p didUpdateValueForCharacteristic:(CBCharacteristic *)ch error:(NSError *)err {
     if (!_token) return;
     if (err) { [self fail:5 reason:@"notification failed"]; return; }
-    if (ch == _rx || ch == _events)
-        acsEvent(_token,ch == _rx ? 2 : 3,NULL,NULL,(void *)ch.value.bytes,(int)ch.value.length);
+    if (ch == _rx || ch == _events) {
+        NSData *value = ch.value;
+        acsEvent(_token,ch == _rx ? 2 : 3,NULL,NULL,(void *)value.bytes,(int)value.length);
+    }
 }
 @end
 
@@ -128,7 +146,7 @@ int acsWrite(void *ptr, const void *bytes, int count) {
         ACSRadio *r = (__bridge ACSRadio *)ptr;
         __block int result = 0;
         dispatch_sync(r.queue, ^{
-            if (r.peer.state != CBPeripheralStateConnected) result = -1;
+            if (r.failed || !r.tx || r.peer.state != CBPeripheralStateConnected) result = -1;
             else if (r.peer.canSendWriteWithoutResponse) {
                 [r.peer writeValue:[NSData dataWithBytes:bytes length:count]
                     forCharacteristic:r.tx type:CBCharacteristicWriteWithoutResponse];
